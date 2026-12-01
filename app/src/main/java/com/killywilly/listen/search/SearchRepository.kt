@@ -84,7 +84,7 @@ class SearchRepository(context: Context) {
 
                 val stream = info.audioStreams
                     .asSequence()
-                    .filter { it.isUrl && it.url.isNotBlank() }
+                    .filter { it.url?.isNotBlank() == true }
                     .sortedWith(
                         compareByDescending<AudioStream> { it.isM4a() }
                             .thenByDescending { it.averageBitrate }
@@ -96,9 +96,16 @@ class SearchRepository(context: Context) {
                         )
                     )
 
+                val directUrl = stream.url?.takeIf { it.isNotBlank() }
+                    ?: return@withContext Result.failure(
+                        SearchFailure.Extraction(
+                            IllegalStateException("The audio stream carried no URL.")
+                        )
+                    )
+
                 Result.success(
                     ResolvedAudio(
-                        url = stream.url,
+                        url = directUrl,
                         title = info.name.orEmpty(),
                         artist = info.uploaderName.orEmpty(),
                         extension = stream.format?.suffix?.takeIf { it.isNotBlank() } ?: "m4a"
