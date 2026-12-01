@@ -31,9 +31,10 @@ data class Song(
     }
 }
 
-/** Extensions the downloader can produce. Kept in one place so the sink and
- *  the scanner agree on what counts as audio. */
+/** Extensions and MIME types the downloader can produce, in one place so the
+ *  sink and the scanner agree on what counts as audio. */
 object AudioFormats {
+
     val MIME_BY_EXTENSION = mapOf(
         "mp3" to "audio/mpeg",
         "m4a" to "audio/mp4",
@@ -41,7 +42,8 @@ object AudioFormats {
         "opus" to "audio/opus",
         "ogg" to "audio/ogg",
         "wav" to "audio/wav",
-        "flac" to "audio/flac"
+        "flac" to "audio/flac",
+        "webm" to "audio/webm"
     )
 
     val EXTENSIONS: Set<String> = MIME_BY_EXTENSION.keys
@@ -55,12 +57,42 @@ object AudioFormats {
         add("audio/x-mpeg")
     }
 
+    /** MediaStore column used to filter the library query. */
+    const val MIME_COLUMN = MediaStore.Audio.Media.MIME_TYPE
+
     fun mimeFor(extension: String): String =
         MIME_BY_EXTENSION[extension.lowercase()] ?: "audio/mpeg"
 
     fun isAudioMime(mime: String?): Boolean =
         mime != null && mime in SCANNABLE_MIME_TYPES
 
-    /** MediaStore column used to filter the library query. */
-    const val MIME_COLUMN = MediaStore.Audio.Media.MIME_TYPE
+    /**
+     * Content-Type from a CDN is rarely clean ("audio/mp4; codecs=mp4a.40.2").
+     * Strip parameters, then map to a container extension the player can open.
+     * Unknown types fall back to m4a, which is what YouTube serves by default.
+     */
+    fun extensionFor(contentType: String?): String {
+        val bare = contentType
+            ?.substringBefore(';')
+            ?.trim()
+            ?.lowercase()
+            ?: return DEFAULT_EXTENSION
+
+        return when (bare) {
+            "audio/mp4", "audio/x-m4a", "audio/m4a", "video/mp4" -> "m4a"
+            "audio/mpeg", "audio/mp3", "audio/mpeg3", "audio/x-mpeg" -> "mp3"
+            "audio/webm", "video/webm" -> "webm"
+            "audio/ogg" -> "ogg"
+            "audio/opus" -> "opus"
+            "audio/aac", "audio/aacp" -> "aac"
+            "audio/wav", "audio/x-wav", "audio/wave" -> "wav"
+            "audio/flac", "audio/x-flac" -> "flac"
+            else -> DEFAULT_EXTENSION
+        }
+    }
+
+    /** Inverse of [extensionFor] for callers that already know the container. */
+    fun mimeForContentType(contentType: String?): String = mimeFor(extensionFor(contentType))
+
+    private const val DEFAULT_EXTENSION = "m4a"
 }
