@@ -372,7 +372,7 @@ private fun QueueRow(job: DownloadJob, onCancel: () -> Unit) {
 
 private fun queueStatus(job: DownloadJob): String = when (job.state) {
     WorkInfo.State.ENQUEUED -> "Waiting for network"
-    WorkInfo.State.RUNNING -> if (job.progress > 0) "${job.progress}%" else "Connecting…"
+    WorkInfo.State.RUNNING -> if (job.progress > 0) "${job.progress}%" else "Preparing…"
     WorkInfo.State.BLOCKED -> "Blocked"
     WorkInfo.State.SUCCEEDED -> job.savedPath?.let { "Saved to $it" } ?: "Saved"
     WorkInfo.State.FAILED -> job.error ?: "Failed"

@@ -13,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.work.CoroutineWorker
@@ -71,7 +72,12 @@ class DownloadWorker(
         return try {
             // startForeground() inside the first 10 s, before any unpacking.
             setForeground(foregroundInfo(percent = 0, title = requestedTitle))
-            withContext(Dispatchers.IO) { DownloadEngine.ensure(applicationContext) }
+            // First run pulls a current extractor. The binary in the AAR is
+            // frozen at library-release time and YouTube outruns it; extracting
+            // with a stale one hangs on the player API and then fails.
+            withContext(Dispatchers.IO) {
+                DownloadEngine.ensureFresh(applicationContext, afterFailure = runAttemptCount > 0)
+            }
             extract(pageUrl, requestedTitle, requestedArtist)
         } catch (cancel: CancellationException) {
             workDir.deleteRecursively()
@@ -128,17 +134,26 @@ class DownloadWorker(
         if (produced == null) {
             val detail = response.err.lineSequence()
                 .map(String::trim)
-                .lastOrNull { it.isNotEmpty() && it.startsWith("ERROR") }
+                .lastOrNull { it.startsWith("ERROR") }
+                ?.removePrefix("ERROR:")
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
                 ?: response.err.lineSequence().lastOrNull { it.isNotBlank() }?.trim()
-                ?: "No audio file came back from the extractor."
+                ?: "The extractor returned no audio."
 
-            // Network hiccups and extractor drift both look like this; retry once,
-            // and refresh the extractor first so the retry is not the same failure.
+            Log.w(
+                TAG,
+                "extraction failed (attempt $runAttemptCount, exit ${response.exitCode}): $detail\n" +
+                    response.err.takeLast(2000)
+            )
+
+            // A retry re-runs doWork, which hits ensureFresh(afterFailure = true)
+            // and pulls a current extractor before trying again — so the second
+            // attempt is not the same failure repeated.
             return if (runAttemptCount < MAX_ATTEMPTS) {
-                withContext(Dispatchers.IO) { DownloadEngine.refresh(applicationContext) }
                 Result.retry()
             } else {
-                Result.failure(workDataOf(KEY_ERROR to detail.takeLast(300)))
+                Result.failure(workDataOf(KEY_ERROR to detail.take(300)))
             }
         }
 
@@ -173,28 +188,33 @@ class DownloadWorker(
     }
 
     private fun buildRequest(pageUrl: String) = YoutubeDLRequest(pageUrl).apply {
-        // Audio-only source; `best` is the fallback for sites without one.
-        addOption("-f", "bestaudio/best")
-        // Remux to m4a. YouTube already serves m4a audio, so this copies the
-        // stream instead of re-encoding it — an mp3 target costs seconds of CPU
-        // per track and buys nothing any player here needs.
-        addOption("-x")
-        addOption("--audio-format", "m4a")
-        addOption("--audio-quality", "0")
-        // Four parallel fragment fetches. This is the difference between a track
-        // taking 4 seconds and taking 20 on a fragmented stream.
+        // m4a first: YouTube already serves AAC in an mp4 container, so this is a
+        // straight byte copy. `bestaudio` is the fallback for sources that only
+        // offer webm/opus, which ExoPlayer still plays.
+        addOption("-f", "bestaudio[ext=m4a]/bestaudio")
+        // No -x, no --audio-format, no --embed-metadata.
+        //
+        // All three are ffmpeg postprocessing. When the ffmpeg unpack fails on
+        // device the file downloads fine and then the postprocessor kills the
+        // job, which is indistinguishable from a network failure in the UI. A
+        // raw m4a needs nothing to be a valid track.
+        //
+        // Four parallel fragment fetches: the difference between a track taking
+        // 4 seconds and taking 20 on a fragmented stream.
         addOption("--concurrent-fragments", 4)
         // A pasted playlist would otherwise yield hundreds of files.
         addOption("--no-playlist")
         // Absolute output path: yt-dlp has no working-directory argument here.
         addOption("-o", "${workDir.absolutePath}/%(title).150B.%(ext)s")
-        // Tag the file so the player and the lock screen show artist and title.
-        addOption("--embed-metadata")
         addOption("--no-warnings")
         addOption("--newline")
         addOption("--no-mtime")
-        addOption("--socket-timeout", 15)
+        // Fail in seconds on a dead CDN instead of sitting on a stalled socket.
+        // Twenty silent seconds reads as a hang, and the user cannot tell it
+        // apart from a crash.
+        addOption("--socket-timeout", 12)
         addOption("--retries", 2)
+        addOption("--extractor-retries", 2)
     }
 
     private fun findProducedAudio(): File? = workDir.listFiles()
@@ -319,7 +339,7 @@ class DownloadWorker(
             .setContentTitle(title)
             .setContentText(
                 when {
-                    percent <= 0 -> "Reading the link…"
+                    percent <= 0 -> "Preparing the extractor…"
                     percent >= 100 -> "Saving to Music…"
                     else -> "$percent%"
                 }
@@ -338,6 +358,7 @@ class DownloadWorker(
 
     companion object {
         const val TAG_ALL = "listen-download"
+        private const val TAG = "ListEnDownload"
         const val KEY_URL = "url"
         const val KEY_TITLE = "title"
         const val KEY_ARTIST = "artist"

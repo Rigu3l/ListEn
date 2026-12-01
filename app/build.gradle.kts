@@ -12,8 +12,8 @@ android {
         applicationId = "com.killywilly.listen"
         minSdk = 26
         targetSdk = 34
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.3"
 
         // yt-dlp-android ships prebuilt python/ffmpeg natives. Shipping only the
         // ABIs that matter keeps the APK from tripling in size.

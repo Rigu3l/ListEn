@@ -21,6 +21,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -77,6 +78,24 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
             started = SharingStarted.WhileSubscribed(5_000),
             initialValue = emptyList()
         )
+
+    init {
+        // A failed job vanishes from the queue, so without this the row is the
+        // only place its error ever appeared — for a few milliseconds. Report
+        // each failure once, by work id.
+        viewModelScope.launch {
+            val reported = mutableSetOf<UUID>()
+            workManager.getWorkInfosByTagFlow(DownloadWorker.TAG_ALL).collect { infos ->
+                for (info in infos) {
+                    if (info.state != WorkInfo.State.FAILED) continue
+                    if (!reported.add(info.id)) continue
+                    val job = info.toDownloadJob()
+                    val detail = job.error?.takeIf { it.isNotBlank() } ?: "Unknown error."
+                    _messages.tryEmit("Download failed: ${job.title} — $detail")
+                }
+            }
+        }
+    }
 
     fun onQueryChange(value: String) {
         _query.value = value
