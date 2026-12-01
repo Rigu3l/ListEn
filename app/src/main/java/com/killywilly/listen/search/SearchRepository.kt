@@ -24,11 +24,28 @@ class SearchRepository(context: Context) {
 
     private val appContext = context.applicationContext
 
+    /**
+     * Repeat searches (retry after a network hiccup, back out and back in) are
+     * served from memory. Five minutes is short enough that a result list never
+     * looks stale, long enough that the second tap is free.
+     */
+    private data class CachedPage(val at: Long, val results: List<SearchResult>)
+
+    private val cache = java.util.concurrent.ConcurrentHashMap<String, CachedPage>()
+
     suspend fun search(query: String, limit: Int = DEFAULT_LIMIT): Result<List<SearchResult>> =
         withContext(Dispatchers.IO) {
             val trimmed = query.trim()
             if (trimmed.isEmpty()) {
                 return@withContext Result.success(emptyList())
+            }
+
+            val key = "${limit}:${trimmed.lowercase()}"
+            cache[key]?.let { hit ->
+                if (System.currentTimeMillis() - hit.at < CACHE_TTL_MS) {
+                    return@withContext Result.success(hit.results)
+                }
+                cache.remove(key)
             }
 
             try {
@@ -41,6 +58,9 @@ class SearchRepository(context: Context) {
                     .addOption("--no-warnings")
                     // One dead entry must not blank the whole page.
                     .addOption("--ignore-errors")
+                    // Fail fast instead of hanging on a stalled socket.
+                    .addOption("--socket-timeout", 10)
+                    .addOption("--retries", 1)
 
                 val response = YoutubeDL.getInstance().execute(request, null, false)
 
@@ -50,7 +70,12 @@ class SearchRepository(context: Context) {
                     )
                 }
 
-                Result.success(parse(response.out, limit))
+                val results = parse(response.out, limit)
+                if (results.isNotEmpty()) {
+                    if (cache.size >= CACHE_ENTRIES) cache.clear()
+                    cache[key] = CachedPage(System.currentTimeMillis(), results)
+                }
+                Result.success(results)
             } catch (io: IOException) {
                 Result.failure(SearchFailure.Network(io))
             } catch (t: Throwable) {
@@ -112,6 +137,8 @@ class SearchRepository(context: Context) {
         const val DEFAULT_LIMIT = 20
         const val MAX_LIMIT = 50
         const val WATCH_BASE = "https://www.youtube.com/watch?v="
+        const val CACHE_TTL_MS = 5L * 60 * 1000
+        const val CACHE_ENTRIES = 8
     }
 }
 

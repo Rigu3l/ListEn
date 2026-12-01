@@ -5,6 +5,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import com.killywilly.listen.download.DownloadEngine
 import com.killywilly.listen.download.DownloadJob
 import com.killywilly.listen.download.DownloadScheduler
 import com.killywilly.listen.download.DownloadWorker
@@ -28,6 +29,9 @@ import java.util.UUID
 /** Everything the downloader tab can be showing. */
 sealed interface SearchUiState {
     data object Idle : SearchUiState
+
+    /** First run only: the bundled engine is unpacking. */
+    data object Preparing : SearchUiState
     data object Loading : SearchUiState
     data class Success(val results: List<SearchResult>) : SearchUiState
     data class Error(val message: String) : SearchUiState
@@ -89,6 +93,14 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
         // A second tap cancels the in-flight query rather than racing it.
         searchJob?.cancel()
         searchJob = viewModelScope.launch {
+            // First run pays the ~40 MB engine unpack. Name it, so a long wait
+            // reads as "setting up" instead of "broken". Application.onCreate
+            // already started this, so it is usually finished before we get here.
+            if (!DownloadEngine.isReady()) {
+                _searchState.value = SearchUiState.Preparing
+                runCatching { DownloadEngine.ensure(getApplication()) }
+            }
+
             _searchState.value = SearchUiState.Loading
             repository.search(trimmed).fold(
                 onSuccess = { results ->

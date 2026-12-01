@@ -149,20 +149,21 @@ private fun DownloaderScreen(
 
             Button(
                 onClick = onSearch,
-                enabled = query.isNotBlank() && state !is SearchUiState.Loading,
+                enabled = query.isNotBlank() && state !is SearchUiState.Loading &&
+                    state !is SearchUiState.Preparing,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(50.dp),
                 shape = RoundedCornerShape(14.dp)
             ) {
-                if (state is SearchUiState.Loading) {
+                if (state is SearchUiState.Loading || state is SearchUiState.Preparing) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(18.dp),
                         strokeWidth = 2.dp,
                         color = MaterialTheme.colorScheme.onPrimary
                     )
                     Spacer(Modifier.width(10.dp))
-                    Text("Searching")
+                    Text(if (state is SearchUiState.Preparing) "Setting up" else "Searching")
                 } else {
                     Icon(
                         Icons.Rounded.Search,
@@ -195,6 +196,7 @@ private fun DownloaderScreen(
 
         when (state) {
             SearchUiState.Idle -> IdlePane()
+            SearchUiState.Preparing -> PreparingPane()
             SearchUiState.Loading -> LoadingPane()
             is SearchUiState.Error -> ErrorPane(state.message, onSearch)
             is SearchUiState.Success -> {
@@ -409,6 +411,28 @@ private fun LoadingPane() {
         )
         Text(
             text = "Digging through the catalogue…",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+@Composable
+private fun PreparingPane() {
+    Pane {
+        CircularProgressIndicator(
+            modifier = Modifier.size(36.dp),
+            strokeWidth = 3.dp,
+            color = MaterialTheme.colorScheme.primary
+        )
+        Text(
+            text = "Setting up the engine",
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.onBackground
+        )
+        Text(
+            text = "First run only. The extractor unpacks about 40 MB, then " +
+                "every search after this is quick.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )

@@ -4,12 +4,16 @@ import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Build
+import com.killywilly.listen.download.DownloadEngine
 
 class ListEnApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
         createDownloadChannel()
+        // The engine unpack is the slowest one-off in the app. Start it now, on
+        // IO, so it overlaps with the first screen instead of stalling search.
+        DownloadEngine.warm(this)
     }
 
     /**

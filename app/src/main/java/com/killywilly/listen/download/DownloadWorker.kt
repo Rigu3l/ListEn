@@ -71,10 +71,7 @@ class DownloadWorker(
         return try {
             // startForeground() inside the first 10 s, before any unpacking.
             setForeground(foregroundInfo(percent = 0, title = requestedTitle))
-            withContext(Dispatchers.IO) {
-                DownloadEngine.ensure(applicationContext)
-                DownloadEngine.refresh(applicationContext)
-            }
+            withContext(Dispatchers.IO) { DownloadEngine.ensure(applicationContext) }
             extract(pageUrl, requestedTitle, requestedArtist)
         } catch (cancel: CancellationException) {
             workDir.deleteRecursively()
@@ -135,8 +132,10 @@ class DownloadWorker(
                 ?: response.err.lineSequence().lastOrNull { it.isNotBlank() }?.trim()
                 ?: "No audio file came back from the extractor."
 
-            // Network hiccups and extractor drift both look like this; retry once.
+            // Network hiccups and extractor drift both look like this; retry once,
+            // and refresh the extractor first so the retry is not the same failure.
             return if (runAttemptCount < MAX_ATTEMPTS) {
+                withContext(Dispatchers.IO) { DownloadEngine.refresh(applicationContext) }
                 Result.retry()
             } else {
                 Result.failure(workDataOf(KEY_ERROR to detail.takeLast(300)))
@@ -176,10 +175,15 @@ class DownloadWorker(
     private fun buildRequest(pageUrl: String) = YoutubeDLRequest(pageUrl).apply {
         // Audio-only source; `best` is the fallback for sites without one.
         addOption("-f", "bestaudio/best")
-        // Extract + transcode. ffmpeg is bundled, so mp3 always succeeds.
+        // Remux to m4a. YouTube already serves m4a audio, so this copies the
+        // stream instead of re-encoding it — an mp3 target costs seconds of CPU
+        // per track and buys nothing any player here needs.
         addOption("-x")
-        addOption("--audio-format", "mp3")
+        addOption("--audio-format", "m4a")
         addOption("--audio-quality", "0")
+        // Four parallel fragment fetches. This is the difference between a track
+        // taking 4 seconds and taking 20 on a fragmented stream.
+        addOption("--concurrent-fragments", 4)
         // A pasted playlist would otherwise yield hundreds of files.
         addOption("--no-playlist")
         // Absolute output path: yt-dlp has no working-directory argument here.
@@ -189,6 +193,8 @@ class DownloadWorker(
         addOption("--no-warnings")
         addOption("--newline")
         addOption("--no-mtime")
+        addOption("--socket-timeout", 15)
+        addOption("--retries", 2)
     }
 
     private fun findProducedAudio(): File? = workDir.listFiles()
