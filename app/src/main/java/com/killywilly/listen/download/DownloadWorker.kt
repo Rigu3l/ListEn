@@ -28,6 +28,7 @@ import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -86,30 +87,35 @@ class DownloadWorker(
         }
 
         // Progress pump: yt-dlp calls back from its own thread, the notification
-        // API must be called from the worker coroutine. StateFlow conflates.
+        // API must be called from a coroutine. StateFlow conflates, so a burst
+        // of callbacks cannot queue up foreground-service updates.
+        // CoroutineWorker is not a CoroutineScope, hence the explicit scope.
         val progress = MutableStateFlow(0)
         var lastPosted = -1
-        val pump = launch {
-            progress.collect { pct ->
-                if (pct == lastPosted) return@collect
-                lastPosted = pct
-                // setProgressAsync is the stable ListenableWorker entry point;
-                // CoroutineWorker's setProgress is a thin wrapper over it.
-                setProgressAsync(workDataOf(KEY_PROGRESS to pct))
-                setForeground(foregroundInfo(pct, titleFor(url)))
-            }
-        }
 
-        try {
-            val request = buildRequest(url)
-            // 0.18.x has no directory argument: the output path lives in -o.
-            // Third positional arg (redirectErrorStream) disambiguates the two
-            // execute() overloads; the trailing lambda is the progress callback.
-            YoutubeDL.getInstance().execute(request, null, false) { pct, _, _ ->
-                progress.value = (pct.coerceIn(0f, 1f) * 100f).toInt()
+        coroutineScope {
+            val pump = launch {
+                progress.collect { pct ->
+                    if (pct == lastPosted) return@collect
+                    lastPosted = pct
+                    setProgressAsync(workDataOf(KEY_PROGRESS to pct))
+                    setForeground(foregroundInfo(pct, titleFor(url)))
+                }
             }
-        } finally {
-            pump.cancel()
+
+            try {
+                val request = buildRequest(url)
+                // execute() blocks on Process.waitFor(), so keep it off Default.
+                // The third positional arg (redirectErrorStream) disambiguates
+                // the two execute() overloads; the trailing lambda is progress.
+                withContext(Dispatchers.IO) {
+                    YoutubeDL.getInstance().execute(request, null, false) { pct, _, _ ->
+                        progress.value = (pct.coerceIn(0f, 1f) * 100f).toInt()
+                    }
+                }
+            } finally {
+                pump.cancel()
+            }
         }
 
         val produced = findProducedAudio()
