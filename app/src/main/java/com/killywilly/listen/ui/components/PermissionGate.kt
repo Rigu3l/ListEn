@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material3.Button
@@ -151,5 +152,35 @@ fun NotificationPermissionGate(content: @Composable () -> Unit) {
             )
         },
         content = content
+    )
+}
+
+/**
+ * Everything the downloader tab needs before it can write a finished file.
+ *
+ * On API 26-28 that includes WRITE_EXTERNAL_STORAGE, which is a separate grant
+ * from the read permission the player asks for. Missing it is a silent failure
+ * deep inside the worker, so it is asked for up front.
+ */
+@Composable
+fun DownloadPermissionGate(content: @Composable () -> Unit) {
+    if (!Permissions.needsLegacyWrite()) {
+        NotificationPermissionGate(content)
+        return
+    }
+    PermissionGate(
+        permission = Permissions.legacyWrite(),
+        title = "Saving needs storage access",
+        rationale = "Finished tracks are written straight into the public Music " +
+            "folder. Android 8 and 9 need permission for that.",
+        icon = {
+            Icon(
+                Icons.Rounded.Download,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(34.dp)
+            )
+        },
+        content = { NotificationPermissionGate(content) }
     )
 }

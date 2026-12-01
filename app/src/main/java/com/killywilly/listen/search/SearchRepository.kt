@@ -1,36 +1,28 @@
 package com.killywilly.listen.search
 
 import android.content.Context
+import com.killywilly.listen.download.DownloadEngine
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import org.schabi.newpipe.extractor.ServiceList
-import org.schabi.newpipe.extractor.search.SearchExtractor
-import org.schabi.newpipe.extractor.stream.AudioStream
-import org.schabi.newpipe.extractor.stream.StreamInfo
-import org.schabi.newpipe.extractor.stream.StreamInfoItem
+import org.json.JSONObject
 import java.io.IOException
 
-/** A direct, downloadable audio URL plus the metadata that travels with it. */
-data class ResolvedAudio(
-    val url: String,
-    val title: String,
-    val artist: String,
-    val extension: String
-)
-
 /**
- * NewPipe Extractor, wrapped for two jobs: search a catalogue, and turn a
- * watch-page URL into a direct audio stream URL.
+ * Catalogue search, backed by yt-dlp's `ytsearch` pseudo-URL.
  *
- * Every call runs on [Dispatchers.IO] — extraction is network-bound and does
- * its own regex/DOM work. Failures come back as `Result.failure` so callers map
- * them to a UI state without a try/catch in the composable layer.
+ * `ytsearch20:<query>` with `--flat-playlist --dump-json` returns one JSON object
+ * per line without hitting each video page, which is what keeps a 20-row search
+ * down to a single network round trip. Every field read here is flat-entry data;
+ * nothing downstream needs a per-item extraction.
+ *
+ * The same binary that searches also downloads, so there is one engine to keep
+ * current instead of two that drift apart.
  */
 class SearchRepository(context: Context) {
 
     private val appContext = context.applicationContext
-
-    // ------------------------------------------------------------------ search
 
     suspend fun search(query: String, limit: Int = DEFAULT_LIMIT): Result<List<SearchResult>> =
         withContext(Dispatchers.IO) {
@@ -40,99 +32,86 @@ class SearchRepository(context: Context) {
             }
 
             try {
-                NewPipeBootstrap.ensure(appContext)
+                DownloadEngine.ensure(appContext)
 
-                val extractor = ServiceList.YouTube.getSearchExtractor(trimmed)
-                val page = extractor.initialPage
+                val request = YoutubeDLRequest("ytsearch${limit.coerceIn(1, MAX_LIMIT)}:$trimmed")
+                    .addOption("--dump-json")
+                    .addOption("--flat-playlist")
+                    .addOption("--skip-download")
+                    .addOption("--no-warnings")
+                    // One dead entry must not blank the whole page.
+                    .addOption("--ignore-errors")
 
-                val results = page.items
-                    .asSequence()
-                    .filterIsInstance<StreamInfoItem>()
-                    .filter { it.url.startsWith("http") }
-                    .take(limit)
-                    .map(::toSearchResult)
-                    .toList()
+                val response = YoutubeDL.getInstance().execute(request, null, false)
 
-                Result.success(results)
-            } catch (nothingFound: SearchExtractor.NothingFoundException) {
-                // A miss is not an error. Empty list drives the empty state.
-                Result.success(emptyList())
+                if (response.exitCode != 0 && response.out.isBlank()) {
+                    return@withContext Result.failure(
+                        SearchFailure.Extraction(IOException(response.err.takeLast(400)))
+                    )
+                }
+
+                Result.success(parse(response.out, limit))
             } catch (io: IOException) {
                 Result.failure(SearchFailure.Network(io))
             } catch (t: Throwable) {
                 Result.failure(SearchFailure.Extraction(t))
             }
         }
-
-    // ---------------------------------------------------------------- stream URL
 
     /**
-     * Resolve a watch page into a direct CDN audio URL.
-     *
-     * Preference order is m4a first — it is the container every OEM MediaStore
-     * and every ExoPlayer build decodes without argument — then highest average
-     * bitrate. DASH audio is fine here: for YouTube the DASH audio stream is a
-     * single complete file behind one videoplayback URL, not separate segments,
-     * so a plain GET returns the whole track.
+     * yt-dlp emits one JSON object per line. Anything that is not a JSON object
+     * (progress lines, stray warnings) is skipped rather than aborting the page.
      */
-    suspend fun resolveAudioStream(pageUrl: String): Result<ResolvedAudio> =
-        withContext(Dispatchers.IO) {
-            try {
-                NewPipeBootstrap.ensure(appContext)
+    private fun parse(raw: String, limit: Int): List<SearchResult> {
+        val out = ArrayList<SearchResult>(limit)
 
-                val info = StreamInfo.getInfo(ServiceList.YouTube, pageUrl)
+        for (line in raw.lineSequence()) {
+            if (out.size >= limit) break
+            val trimmed = line.trim()
+            if (!trimmed.startsWith("{")) continue
 
-                val stream = info.audioStreams
-                    .asSequence()
-                    .filter { it.url?.isNotBlank() == true }
-                    .sortedWith(
-                        compareByDescending<AudioStream> { it.isM4a() }
-                            .thenByDescending { it.averageBitrate }
-                    )
-                    .firstOrNull()
-                    ?: return@withContext Result.failure(
-                        SearchFailure.Extraction(
-                            IllegalStateException("No audio stream came back for that track.")
-                        )
-                    )
+            val json = runCatching { JSONObject(trimmed) }.getOrNull() ?: continue
 
-                val directUrl = stream.url?.takeIf { it.isNotBlank() }
-                    ?: return@withContext Result.failure(
-                        SearchFailure.Extraction(
-                            IllegalStateException("The audio stream carried no URL.")
-                        )
-                    )
+            // Flat entries carry the bare video id in `id`; full entries carry a URL.
+            val id = json.optString("id").takeIf { it.isNotBlank() }
+                ?: json.optString("url").takeIf { it.isNotBlank() }
+                ?: continue
+            val pageUrl = if (id.startsWith("http")) id else "$WATCH_BASE$id"
 
-                Result.success(
-                    ResolvedAudio(
-                        url = directUrl,
-                        title = info.name.orEmpty(),
-                        artist = info.uploaderName.orEmpty(),
-                        extension = stream.format?.suffix?.takeIf { it.isNotBlank() } ?: "m4a"
-                    )
-                )
-            } catch (io: IOException) {
-                Result.failure(SearchFailure.Network(io))
-            } catch (t: Throwable) {
-                Result.failure(SearchFailure.Extraction(t))
-            }
+            out += SearchResult(
+                id = pageUrl,
+                title = json.optString("title").takeIf { it.isNotBlank() } ?: "Untitled",
+                uploader = json.optString("uploader")
+                    .ifBlank { json.optString("channel") }
+                    .ifBlank { json.optString("artist") },
+                durationMs = (json.optDouble("duration", 0.0) * 1000.0).toLong()
+                    .coerceAtLeast(0L),
+                thumbnailUrl = thumbnailFor(json, id),
+                url = pageUrl
+            )
         }
 
-    private fun AudioStream.isM4a(): Boolean =
-        format?.mimeType?.startsWith("audio/mp4") == true
+        return out
+    }
 
-    private fun toSearchResult(item: StreamInfoItem): SearchResult = SearchResult(
-        id = item.url,
-        title = item.name.takeIf { it.isNotBlank() } ?: "Untitled",
-        uploader = item.uploaderName.orEmpty(),
-        // NewPipe reports stream duration in whole seconds.
-        durationMs = item.duration.coerceAtLeast(0L) * 1000L,
-        thumbnailUrl = item.thumbnails.firstOrNull()?.url,
-        url = item.url
-    )
+    private fun thumbnailFor(json: JSONObject, id: String): String {
+        val direct = json.optString("thumbnail")
+        if (direct.isNotBlank()) return direct
+
+        val list = json.optJSONArray("thumbnails")
+        if (list != null && list.length() > 0) {
+            val last = list.optJSONObject(list.length() - 1)?.optString("url").orEmpty()
+            if (last.isNotBlank()) return last
+        }
+
+        // Deterministic fallback: every YouTube video has a mq thumbnail.
+        return "https://i.ytimg.com/vi/$id/mqdefault.jpg"
+    }
 
     private companion object {
         const val DEFAULT_LIMIT = 20
+        const val MAX_LIMIT = 50
+        const val WATCH_BASE = "https://www.youtube.com/watch?v="
     }
 }
 
@@ -141,11 +120,18 @@ sealed class SearchFailure(message: String, cause: Throwable? = null) : Exceptio
     class Network(cause: Throwable) :
         SearchFailure("Could not reach the service. Check the connection.", cause)
 
-    class Extraction(cause: Throwable) :
-        SearchFailure("The service did not answer in a shape we understand.", cause)
+    class Extraction(cause: Throwable) : SearchFailure(
+        cause.message
+            ?.lineSequence()
+            ?.map(String::trim)
+            ?.lastOrNull { it.isNotEmpty() }
+            ?.let { "Search failed: ${it.take(160)}" }
+            ?: "The service did not answer in a shape we understand.",
+        cause
+    )
 }
 
-/** Human-readable text for a failed search or a failed resolve. */
+/** Human-readable text for a failed search. */
 fun Throwable.toUserMessage(): String = when (this) {
     is SearchFailure -> message ?: "Search failed."
     is IOException -> "Network error. Check the connection and try again."

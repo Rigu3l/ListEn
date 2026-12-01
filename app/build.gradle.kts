@@ -12,8 +12,14 @@ android {
         applicationId = "com.killywilly.listen"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "1.2"
+
+        // yt-dlp-android ships prebuilt python/ffmpeg natives. Shipping only the
+        // ABIs that matter keeps the APK from tripling in size.
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+        }
     }
 
     buildTypes {
@@ -49,16 +55,13 @@ android {
                 "/META-INF/{AL2.0,LGPL2.1}",
                 "/META-INF/DEPENDENCIES",
                 "/META-INF/INDEX.LIST",
-                "META-INF/*.kotlin_module",
-                "/META-INF/*.SF",
-                "/META-INF/*.DSA",
-                "/META-INF/*.RSA"
+                "META-INF/*.kotlin_module"
             )
-            // Rhino and JSoup both ship service descriptors at the same paths.
-            pickFirsts += setOf(
-                "META-INF/services/javax.script.ScriptEngineFactory",
-                "META-INF/services/*"
-            )
+        }
+        // yt-dlp-android exec()s a bundled python from the native lib dir, which
+        // requires the libraries to be extracted to disk rather than mmap'd.
+        jniLibs {
+            useLegacyPackaging = true
         }
     }
 
@@ -104,12 +107,10 @@ dependencies {
 
     implementation("io.coil-kt:coil-compose:2.7.0")
 
-    // Search + stream resolution. The aggregator POM pulls in the extractor,
-    // nanojson, jsoup and rhino; it is JitPack-only.
-    implementation("com.github.TeamNewPipe:NewPipeExtractor:v0.24.2")
-
-    // NewPipe delegates every fetch to a Downloader implementation we supply.
-    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // Search and download engine (Maven Central). The bundled yt-dlp binary is
+    // self-updating at runtime, so site changes do not need an app release.
+    implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
+    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
 
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.2")
 

@@ -27,7 +27,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.killywilly.listen.ui.components.AudioPermissionGate
-import com.killywilly.listen.ui.components.NotificationPermissionGate
+import com.killywilly.listen.ui.components.DownloadPermissionGate
 import com.killywilly.listen.ui.downloader.DownloaderRoute
 import com.killywilly.listen.ui.downloader.DownloaderViewModel
 import com.killywilly.listen.ui.player.FullPlayerRoute
@@ -109,7 +109,7 @@ fun ListEnApp(startDestination: String = Routes.PLAYER) {
                 }
             }
             composable(Routes.DOWNLOAD) {
-                NotificationPermissionGate {
+                DownloadPermissionGate {
                     val downloaderViewModel: DownloaderViewModel = viewModel()
                     DownloaderRoute(viewModel = downloaderViewModel)
                 }

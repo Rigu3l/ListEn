@@ -23,39 +23,40 @@ import com.killywilly.listen.ListEnApp
 import com.killywilly.listen.MainActivity
 import com.killywilly.listen.R
 import com.killywilly.listen.data.AudioFormats
-import com.killywilly.listen.search.ResolvedAudio
-import com.killywilly.listen.search.SearchRepository
-import com.killywilly.listen.search.toUserMessage
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
-import okhttp3.Request
 import java.io.File
-import java.util.concurrent.TimeUnit
 
 /**
  * One search-result tap, start to finish:
  *
- *   1. resolve the watch-page URL into a direct CDN audio URL (NewPipe)
- *   2. stream those bytes into the public Music/ListEn directory
- *   3. keep the notification in sync with real byte progress the whole way
+ *   1. bring the yt-dlp engine up (and refresh it if it has gone stale)
+ *   2. extract + transcode the best audio to mp3 inside a private cache dir
+ *   3. copy the result into public Music/ListEn through MediaStore
+ *   4. keep the notification in sync with real progress the whole way
  *
- * The worker takes the `StreamInfoItem.url()` value from the search result, not
- * a pre-resolved CDN link. Resolution happens inside the worker on purpose: CDN
- * URLs expire, so a retry has to mint a fresh one rather than replay a dead one.
+ * The input is the `StreamInfoItem.url()` value from the search result — a watch
+ * page. Extraction happens here rather than at tap time so a retry re-extracts
+ * and gets fresh CDN URLs instead of replaying expired ones.
  *
  * Write strategy:
  *   API 29+   insert a pending MediaStore row, stream into it, flip IS_PENDING.
  *   API 26-28 write to the public Music dir, then notify the media scanner.
- *
- * A failed or cancelled transfer deletes its own row, so the library never
- * grows a zero-byte ghost.
  */
 class DownloadWorker(
     appContext: Context,
     params: WorkerParameters
 ) : CoroutineWorker(appContext, params) {
+
+    private val workDir: File by lazy {
+        File(applicationContext.cacheDir, "listen-download/$id")
+    }
 
     override suspend fun doWork(): Result {
         val pageUrl = inputData.getString(KEY_URL)?.trim().orEmpty()
@@ -68,96 +69,153 @@ class DownloadWorker(
         val requestedArtist = inputData.getString(KEY_ARTIST)?.trim().orEmpty()
 
         return try {
-            // startForeground() inside the first 10 s, before the network work.
+            // startForeground() inside the first 10 s, before any unpacking.
             setForeground(foregroundInfo(percent = 0, title = requestedTitle))
-
-            val resolved = withContext(Dispatchers.IO) {
-                SearchRepository(applicationContext).resolveAudioStream(pageUrl)
+            withContext(Dispatchers.IO) {
+                DownloadEngine.ensure(applicationContext)
+                DownloadEngine.refresh(applicationContext)
             }
-
-            resolved.fold(
-                onSuccess = { audio ->
-                    val title = audio.title.takeIf { it.isNotBlank() } ?: requestedTitle
-                    val artist = requestedArtist.ifBlank { audio.artist }
-                    withContext(Dispatchers.IO) { transfer(audio, title, artist) }
-                },
-                onFailure = { failure ->
-                    if (runAttemptCount < MAX_RESOLVE_ATTEMPTS) {
-                        Result.retry()
-                    } else {
-                        Result.failure(
-                            workDataOf(KEY_ERROR to "Could not reach the audio: ${failure.toUserMessage()}")
-                        )
-                    }
-                }
-            )
+            extract(pageUrl, requestedTitle, requestedArtist)
         } catch (cancel: CancellationException) {
+            workDir.deleteRecursively()
             throw cancel
         } catch (t: Throwable) {
+            workDir.deleteRecursively()
             Result.failure(
                 workDataOf(KEY_ERROR to (t.message ?: t.javaClass.simpleName))
             )
         }
     }
 
-    // ------------------------------------------------------------------ transfer
+    // ---------------------------------------------------------------- extraction
 
-    private suspend fun transfer(audio: ResolvedAudio, title: String, artist: String): Result {
-        val request = Request.Builder()
-            .url(audio.url)
-            .header("User-Agent", USER_AGENT)
-            .header("Accept", "*/*")
-            .build()
+    private suspend fun extract(
+        pageUrl: String,
+        requestedTitle: String,
+        requestedArtist: String
+    ): Result {
+        workDir.deleteRecursively()
+        workDir.mkdirs()
+        if (!workDir.isDirectory) {
+            return Result.failure(workDataOf(KEY_ERROR to "Cache directory unavailable."))
+        }
 
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                return if (response.code in RETRYABLE_CODES &&
-                    runAttemptCount < MAX_RESOLVE_ATTEMPTS
-                ) {
-                    // An expired token looks like a 403/410. Retry re-resolves.
-                    Result.retry()
-                } else {
-                    Result.failure(
-                        workDataOf(KEY_ERROR to "Server returned HTTP ${response.code}.")
-                    )
+        // Progress pump: yt-dlp calls back from its own thread, the notification
+        // API must be called from a coroutine. StateFlow conflates, so a burst of
+        // callbacks cannot queue up foreground-service updates.
+        val progress = MutableStateFlow(0)
+        var lastPosted = -1
+
+        val response = coroutineScope {
+            val pump = launch {
+                progress.collect { pct ->
+                    if (pct == lastPosted) return@collect
+                    lastPosted = pct
+                    setProgressAsync(workDataOf(KEY_PROGRESS to pct))
+                    setForeground(foregroundInfo(pct, requestedTitle))
                 }
             }
 
-            val body = response.body
-                ?: return Result.failure(workDataOf(KEY_ERROR to "Empty response body."))
-
-            val totalBytes = body.contentLength()
-            val contentType = response.header("Content-Type")
-            val extension = contentType
-                ?.takeIf { it.startsWith("audio/") }
-                ?.let(AudioFormats::extensionFor)
-                ?: audio.extension
-            val mimeType = AudioFormats.mimeFor(extension)
-            val displayName = safeFileName(title, extension)
-
-            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                transferScoped(body, displayName, mimeType, title, artist, totalBytes)
-            } else {
-                transferLegacy(body, displayName, mimeType, title, totalBytes)
+            try {
+                withContext(Dispatchers.IO) {
+                    YoutubeDL.getInstance().execute(buildRequest(pageUrl), null, false) { pct, _, _ ->
+                        progress.value = (pct.coerceIn(0f, 1f) * 100f).toInt()
+                    }
+                }
+            } finally {
+                pump.cancel()
             }
+        }
+
+        val produced = findProducedAudio()
+        if (produced == null) {
+            val detail = response.err.lineSequence()
+                .map(String::trim)
+                .lastOrNull { it.isNotEmpty() && it.startsWith("ERROR") }
+                ?: response.err.lineSequence().lastOrNull { it.isNotBlank() }?.trim()
+                ?: "No audio file came back from the extractor."
+
+            // Network hiccups and extractor drift both look like this; retry once.
+            return if (runAttemptCount < MAX_ATTEMPTS) {
+                Result.retry()
+            } else {
+                Result.failure(workDataOf(KEY_ERROR to detail.takeLast(300)))
+            }
+        }
+
+        progress.value = 100
+        setForeground(foregroundInfo(percent = 100, title = requestedTitle))
+
+        // The extractor's filename is already sanitised; keep it for the library.
+        val title = produced.nameWithoutExtension.takeIf { it.isNotBlank() } ?: requestedTitle
+        val mimeType = AudioFormats.mimeFor(produced.extension)
+
+        val published = withContext(Dispatchers.IO) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                publishScoped(produced, title, requestedArtist, mimeType)
+            } else {
+                publishLegacy(produced, title, requestedArtist)
+            }
+        }
+
+        workDir.deleteRecursively()
+
+        return if (published != null) {
+            Result.success(
+                workDataOf(
+                    KEY_URI to published.uri.toString(),
+                    KEY_PATH to published.displayPath,
+                    KEY_TITLE to title
+                )
+            )
+        } else {
+            Result.failure(workDataOf(KEY_ERROR to "Could not write to the Music library."))
         }
     }
 
-    private suspend fun transferScoped(
-        body: okhttp3.ResponseBody,
-        displayName: String,
-        mimeType: String,
+    private fun buildRequest(pageUrl: String) = YoutubeDLRequest(pageUrl).apply {
+        // Audio-only source; `best` is the fallback for sites without one.
+        addOption("-f", "bestaudio/best")
+        // Extract + transcode. ffmpeg is bundled, so mp3 always succeeds.
+        addOption("-x")
+        addOption("--audio-format", "mp3")
+        addOption("--audio-quality", "0")
+        // A pasted playlist would otherwise yield hundreds of files.
+        addOption("--no-playlist")
+        // Absolute output path: yt-dlp has no working-directory argument here.
+        addOption("-o", "${workDir.absolutePath}/%(title).150B.%(ext)s")
+        // Tag the file so the player and the lock screen show artist and title.
+        addOption("--embed-metadata")
+        addOption("--no-warnings")
+        addOption("--newline")
+        addOption("--no-mtime")
+    }
+
+    private fun findProducedAudio(): File? = workDir.listFiles()
+        ?.asSequence()
+        ?.filter { it.isFile && it.length() > 0L }
+        ?.filter { it.extension.lowercase() in AudioFormats.EXTENSIONS }
+        // The largest file is the audio; thumbnails and part files are smaller.
+        ?.maxByOrNull { it.length() }
+
+    // -------------------------------------------------------------- media store
+
+    private data class Published(val uri: Uri, val displayPath: String)
+
+    /** API 29+: insert a pending row, stream bytes in, then flip IS_PENDING. */
+    private fun publishScoped(
+        source: File,
         title: String,
         artist: String,
-        totalBytes: Long
-    ): Result {
+        mimeType: String
+    ): Published? {
         val resolver = applicationContext.contentResolver
         val collection = MediaStore.Audio.Media.getContentUri(
             MediaStore.VOLUME_EXTERNAL_PRIMARY
         )
 
         val values = ContentValues().apply {
-            put(MediaStore.Audio.Media.DISPLAY_NAME, displayName)
+            put(MediaStore.Audio.Media.DISPLAY_NAME, source.name)
             put(MediaStore.Audio.Media.TITLE, title)
             put(MediaStore.Audio.Media.ARTIST, artist.ifBlank { null })
             put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
@@ -169,126 +227,53 @@ class DownloadWorker(
             )
         }
 
-        val uri = resolver.insert(collection, values)
-            ?: return Result.failure(
-                workDataOf(KEY_ERROR to "Could not create the MediaStore row.")
-            )
+        val uri = resolver.insert(collection, values) ?: return null
 
-        try {
-            resolver.openOutputStream(uri, "w")?.use { output ->
-                body.byteStream().use { input ->
-                    copyWithProgress(input, output, totalBytes, title)
-                }
+        val written = runCatching {
+            resolver.openOutputStream(uri, "w")?.use { out ->
+                source.inputStream().use { input -> input.copyTo(out, COPY_BUFFER) }
             } ?: error("openOutputStream returned null")
-
-            val publish = ContentValues().apply {
-                put(MediaStore.Audio.Media.IS_PENDING, 0)
-            }
-            resolver.update(uri, publish, null, null)
-
-            return Result.success(
-                workDataOf(
-                    KEY_URI to uri.toString(),
-                    KEY_PATH to "$SUBFOLDER/$displayName",
-                    KEY_TITLE to title
-                )
-            )
-        } catch (cancel: CancellationException) {
-            runCatching { resolver.delete(uri, null, null) }
-            throw cancel
-        } catch (t: Throwable) {
-            runCatching { resolver.delete(uri, null, null) }
-            return Result.failure(workDataOf(KEY_ERROR to (t.message ?: "Write failed.")))
         }
+
+        if (written.isFailure) {
+            runCatching { resolver.delete(uri, null, null) }
+            return null
+        }
+
+        val publish = ContentValues().apply {
+            put(MediaStore.Audio.Media.IS_PENDING, 0)
+        }
+        resolver.update(uri, publish, null, null)
+
+        return Published(uri, "$SUBFOLDER/${source.name}")
     }
 
-    private suspend fun transferLegacy(
-        body: okhttp3.ResponseBody,
-        displayName: String,
-        mimeType: String,
-        title: String,
-        totalBytes: Long
-    ): Result {
+    /** API 26-28: no scoped storage, write the file and tell the scanner. */
+    private fun publishLegacy(source: File, title: String, artist: String): Published? {
         val granted = ContextCompat.checkSelfPermission(
             applicationContext, Manifest.permission.WRITE_EXTERNAL_STORAGE
         ) == PackageManager.PERMISSION_GRANTED
-        if (!granted) {
-            return Result.failure(
-                workDataOf(KEY_ERROR to "Storage permission is required on Android 8 and 9.")
-            )
-        }
-        if (Environment.getExternalStorageState() != Environment.MEDIA_MOUNTED) {
-            return Result.failure(workDataOf(KEY_ERROR to "External storage is not mounted."))
-        }
+        if (!granted) return null
+        if (Environment.getExternalStorageState() != Environment.MEDIA_MOUNTED) return null
 
         @Suppress("DEPRECATION")
         val musicDir = Environment.getExternalStoragePublicDirectory(
             Environment.DIRECTORY_MUSIC
         )
         val target = File(musicDir, SUBFOLDER).apply { mkdirs() }
-        val dest = File(target, displayName)
+        val dest = File(target, source.name)
 
-        return try {
-            dest.outputStream().use { output ->
-                body.byteStream().use { input ->
-                    copyWithProgress(input, output, totalBytes, title)
+        return runCatching {
+            source.inputStream().use { input ->
+                dest.outputStream().use { output ->
+                    input.copyTo(output, COPY_BUFFER)
                 }
             }
             MediaScannerConnection.scanFile(
-                applicationContext, arrayOf(dest.absolutePath), arrayOf(mimeType), null
+                applicationContext, arrayOf(dest.absolutePath), null, null
             )
-            Result.success(
-                workDataOf(
-                    KEY_URI to Uri.fromFile(dest).toString(),
-                    KEY_PATH to "$SUBFOLDER/$displayName",
-                    KEY_TITLE to title
-                )
-            )
-        } catch (cancel: CancellationException) {
-            dest.delete()
-            throw cancel
-        } catch (t: Throwable) {
-            dest.delete()
-            Result.failure(workDataOf(KEY_ERROR to (t.message ?: "Write failed.")))
-        }
-    }
-
-    /**
-     * 64 KB chunks, notification throttled to whole-percent changes. Without the
-     * gate a fast CDN fires hundreds of foreground updates per second and the
-     * system starts dropping them.
-     */
-    private suspend fun copyWithProgress(
-        input: java.io.InputStream,
-        output: java.io.OutputStream,
-        totalBytes: Long,
-        title: String
-    ) {
-        val buffer = ByteArray(COPY_BUFFER)
-        var written = 0L
-        var lastPercent = -1
-
-        while (true) {
-            if (isStopped) throw CancellationException("Worker cancelled")
-
-            val read = input.read(buffer)
-            if (read < 0) break
-            if (read == 0) continue
-
-            output.write(buffer, 0, read)
-            written += read
-
-            if (totalBytes > 0L) {
-                val percent = ((written * 100L) / totalBytes).toInt().coerceIn(0, 99)
-                if (percent != lastPercent) {
-                    lastPercent = percent
-                    setProgressAsync(workDataOf(KEY_PROGRESS to percent))
-                    setForeground(foregroundInfo(percent, title))
-                }
-            }
-        }
-
-        output.flush()
+            Published(Uri.fromFile(dest), "$SUBFOLDER/${dest.name}")
+        }.getOrNull()
     }
 
     // ------------------------------------------------------------- notification
@@ -328,8 +313,8 @@ class DownloadWorker(
             .setContentTitle(title)
             .setContentText(
                 when {
-                    percent <= 0 -> "Resolving the stream…"
-                    percent >= 99 -> "Finishing…"
+                    percent <= 0 -> "Reading the link…"
+                    percent >= 100 -> "Saving to Music…"
                     else -> "$percent%"
                 }
             )
@@ -343,17 +328,6 @@ class DownloadWorker(
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
-    }
-
-    private fun safeFileName(title: String, extension: String): String {
-        val cleaned = title
-            .replace(ILLEGAL_FILE_CHARS, " ")
-            .replace(WHITESPACE_RUN, " ")
-            .trim()
-            .trim('.')
-            .take(MAX_NAME_LENGTH)
-            .ifBlank { "Audio" }
-        return "$cleaned.$extension"
     }
 
     companion object {
@@ -371,30 +345,8 @@ class DownloadWorker(
         private const val REQUEST_OPEN = 100
         private const val REQUEST_CANCEL = 101
         private const val COPY_BUFFER = 64 * 1024
-        private const val MAX_NAME_LENGTH = 120
 
-        /** Resolve attempt 0 plus 2 retries; each retry mints a fresh CDN URL. */
-        private const val MAX_RESOLVE_ATTEMPTS = 2
-
-        private val RETRYABLE_CODES = setOf(403, 408, 410, 429, 500, 502, 503, 504)
-
-        // YouTube's CDN rejects requests without a plausible UA on some routes.
-        private const val USER_AGENT =
-            "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 " +
-                "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
-
-        private val ILLEGAL_FILE_CHARS = Regex("""[\\/:*?"<>|\u0000-\u001F]""")
-        private val WHITESPACE_RUN = Regex("""\s+""")
-
-        /** One client for the whole process; the worker can run more than once. */
-        private val client: OkHttpClient by lazy {
-            OkHttpClient.Builder()
-                .connectTimeout(20, TimeUnit.SECONDS)
-                .readTimeout(30, TimeUnit.SECONDS)
-                .callTimeout(30, TimeUnit.MINUTES)
-                .retryOnConnectionFailure(true)
-                .followRedirects(true)
-                .build()
-        }
+        /** Attempt 0 plus one retry, which re-extracts with fresh URLs. */
+        private const val MAX_ATTEMPTS = 1
     }
 }
