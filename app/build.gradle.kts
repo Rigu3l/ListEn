@@ -107,9 +107,9 @@ dependencies {
 
     implementation("io.coil-kt:coil-compose:2.7.0")
 
-    // Download engine. Bump the tag if JitPack 404s or YouTube extraction breaks.
-    implementation("com.github.yausername.youtubedl-android:library:0.17.4")
-    implementation("com.github.yausername.youtubedl-android:ffmpeg:0.17.4")
+    // Download engine (Maven Central). Bump if YouTube extraction breaks.
+    implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
+    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
 
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.2")
 

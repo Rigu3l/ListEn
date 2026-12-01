@@ -18,11 +18,6 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
-        // yt-dlp-android is only published to JitPack. Scoped so a JitPack
-        // outage can never poison resolution of google()/mavenCentral() deps.
-        maven("https://jitpack.io") {
-            content { includeGroupByRegex("com\\.github\\.yausername.*") }
-        }
     }
 }
 

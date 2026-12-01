@@ -102,7 +102,10 @@ class DownloadWorker(
 
         try {
             val request = buildRequest(url)
-            YoutubeDL.getInstance().execute(request, workDir.absolutePath) { pct, _, _ ->
+            // 0.18.x has no directory argument: the output path lives in -o.
+            // Third positional arg (redirectErrorStream) disambiguates the two
+            // execute() overloads; the trailing lambda is the progress callback.
+            YoutubeDL.getInstance().execute(request, null, false) { pct, _, _ ->
                 progress.value = (pct.coerceIn(0f, 1f) * 100f).toInt()
             }
         } finally {
@@ -148,8 +151,9 @@ class DownloadWorker(
         addOption("--audio-quality", "0")
         // A pasted playlist URL should still yield one track, not 400.
         addOption("--no-playlist")
+        // Absolute output path: the library no longer takes a directory argument.
         // Keep the filename sane without stripping unicode.
-        addOption("-o", "%(title).150B.%(ext)s")
+        addOption("-o", "${workDir.absolutePath}/%(title).150B.%(ext)s")
         // Quiet the console noise; the callback carries what we need.
         addOption("--no-warnings")
         addOption("--newline")
