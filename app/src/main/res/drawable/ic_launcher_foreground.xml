@@ -1,0 +1,10 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Note head + stem, centred inside the adaptive-icon safe zone. -->
+    <path
+        android:fillColor="#FFB020"
+        android:pathData="M62,28 L62,62.5 A9.5,9.5 0 1,1 56,54 L56,38 L42,41.5 L42,68.5 A9.5,9.5 0 1,1 36,60 L36,34 Z" />
+</vector>

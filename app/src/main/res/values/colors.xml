@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="housing">#0B0C0F</color>
+    <color name="housing_raised">#14161B</color>
+    <color name="wire_amber">#FFB020</color>
+</resources>

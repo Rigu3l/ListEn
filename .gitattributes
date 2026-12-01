@@ -1,0 +1,8 @@
+# Gradle wrapper must stay LF or it dies with "bad interpreter" on Linux CI.
+* text=auto
+gradlew text eol=lf
+*.sh text eol=lf
+*.bat text eol=crlf
+*.jar binary
+*.png binary
+*.webp binary
