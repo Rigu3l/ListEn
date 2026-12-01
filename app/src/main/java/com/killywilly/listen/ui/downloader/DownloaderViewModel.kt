@@ -64,9 +64,12 @@ class DownloaderViewModel(application: Application) : AndroidViewModel(applicati
     val jobs: StateFlow<List<DownloadJob>> = workManager
         .getWorkInfosByTagFlow(DownloadWorker.TAG_ALL)
         .map { infos ->
+            // Only live work. Finished and failed jobs leave the strip as soon
+            // as they settle — the downloader tab is a queue, not a history.
             infos.asSequence()
                 .map(WorkInfo::toDownloadJob)
-                .sortedWith(compareByDescending<DownloadJob> { it.isActive })
+                .filter { it.isActive }
+                .sortedByDescending { it.progress }
                 .toList()
         }
         .stateIn(

@@ -172,7 +172,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun next() {
-        controller?.let { if (it.hasNextMediaItem()) it.seekToNextMediaItem() }
+        val bound = controller ?: return
+        when {
+            bound.hasNextMediaItem() -> bound.seekToNextMediaItem()
+            // End of the queue: loop back to the top instead of doing nothing.
+            bound.mediaItemCount > 0 -> {
+                bound.seekToDefaultPosition(0)
+                bound.play()
+            }
+        }
     }
 
     fun previous() {

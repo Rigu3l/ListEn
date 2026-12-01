@@ -1,12 +1,9 @@
 package com.killywilly.listen.ui.player
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -16,17 +13,11 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Repeat
-import androidx.compose.material.icons.rounded.RepeatOne
-import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material3.Icon
@@ -44,16 +35,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.media3.common.Player
-import com.killywilly.listen.data.Song
 import com.killywilly.listen.ui.components.AlbumArt
 import com.killywilly.listen.ui.components.formatDuration
 
+/**
+ * Full-screen player. Art, title, seek, three buttons — nothing else.
+ *
+ * The queue lives in the library list, not here. This screen is for the track
+ * that is playing, so it stays usable with one hand on a locked run.
+ */
 @Composable
 fun FullPlayerRoute(
     viewModel: PlayerViewModel,
@@ -69,9 +62,6 @@ fun FullPlayerRoute(
         onNext = viewModel::next,
         onPrevious = viewModel::previous,
         onSeek = viewModel::seekTo,
-        onToggleShuffle = viewModel::toggleShuffle,
-        onCycleRepeat = viewModel::cycleRepeat,
-        onSongClick = viewModel::playSong,
         modifier = modifier
     )
 }
@@ -84,9 +74,6 @@ private fun FullPlayerScreen(
     onNext: () -> Unit,
     onPrevious: () -> Unit,
     onSeek: (Long) -> Unit,
-    onToggleShuffle: () -> Unit,
-    onCycleRepeat: () -> Unit,
-    onSongClick: (Song) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val song = state.currentSong
@@ -115,8 +102,6 @@ private fun FullPlayerScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.weight(1f)
             )
-            CountChip(text = "${state.songs.size} in queue")
-            Spacer(Modifier.width(12.dp))
         }
 
         if (song == null) {
@@ -130,13 +115,14 @@ private fun FullPlayerScreen(
             return@Column
         }
 
+        // Art and titles sit centred in whatever space is left over.
         Column(
             modifier = Modifier
                 .weight(1f)
-                .padding(horizontal = 24.dp)
+                .fillMaxWidth()
+                .padding(horizontal = 28.dp),
+            verticalArrangement = Arrangement.Center
         ) {
-            Spacer(Modifier.height(8.dp))
-
             AlbumArt(
                 artworkUri = song.albumArtUri,
                 seed = song.albumId,
@@ -147,7 +133,7 @@ private fun FullPlayerScreen(
                     .aspectRatio(1f)
             )
 
-            Spacer(Modifier.height(26.dp))
+            Spacer(Modifier.height(28.dp))
 
             Text(
                 text = song.title,
@@ -164,52 +150,27 @@ private fun FullPlayerScreen(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+        }
 
-            Spacer(Modifier.height(18.dp))
-
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 24.dp, end = 24.dp, bottom = 36.dp)
+        ) {
             SeekBar(
                 positionMs = state.positionMs,
                 durationMs = state.durationMs,
                 onSeek = onSeek
             )
 
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(14.dp))
 
             TransportRow(
                 isPlaying = state.isPlaying,
-                shuffle = state.shuffle,
-                repeatMode = state.repeatMode,
                 onPlayPause = onPlayPause,
                 onNext = onNext,
-                onPrevious = onPrevious,
-                onToggleShuffle = onToggleShuffle,
-                onCycleRepeat = onCycleRepeat
+                onPrevious = onPrevious
             )
-
-            Spacer(Modifier.height(18.dp))
-
-            Text(
-                text = "UP NEXT",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(Modifier.height(8.dp))
-        }
-
-        LazyColumn(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp)
-        ) {
-            itemsIndexed(items = state.songs, key = { _, s -> s.id }) { index, queued ->
-                QueueRow(
-                    index = index,
-                    song = queued,
-                    isCurrent = queued.id == song.id,
-                    onClick = { onSongClick(queued) }
-                )
-            }
         }
     }
 }
@@ -265,46 +226,29 @@ private fun SeekBar(
 @Composable
 private fun TransportRow(
     isPlaying: Boolean,
-    shuffle: Boolean,
-    repeatMode: Int,
     onPlayPause: () -> Unit,
     onNext: () -> Unit,
-    onPrevious: () -> Unit,
-    onToggleShuffle: () -> Unit,
-    onCycleRepeat: () -> Unit
+    onPrevious: () -> Unit
 ) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceEvenly,
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 4.dp)
+        horizontalArrangement = Arrangement.Center,
+        modifier = Modifier.fillMaxWidth()
     ) {
-        IconButton(onClick = onToggleShuffle) {
-            Icon(
-                imageVector = Icons.Rounded.Shuffle,
-                contentDescription = "Shuffle",
-                tint = if (shuffle) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
-                modifier = Modifier.size(24.dp)
-            )
-        }
-
-        IconButton(onClick = onPrevious) {
+        IconButton(onClick = onPrevious, modifier = Modifier.size(56.dp)) {
             Icon(
                 imageVector = Icons.Rounded.SkipPrevious,
                 contentDescription = "Previous",
                 tint = MaterialTheme.colorScheme.onBackground,
-                modifier = Modifier.size(36.dp)
+                modifier = Modifier.size(40.dp)
             )
         }
 
+        Spacer(Modifier.width(28.dp))
+
         Box(
             modifier = Modifier
-                .size(70.dp)
+                .size(76.dp)
                 .clip(CircleShape)
                 .background(MaterialTheme.colorScheme.primary),
             contentAlignment = Alignment.Center
@@ -314,94 +258,20 @@ private fun TransportRow(
                     imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                     contentDescription = if (isPlaying) "Pause" else "Play",
                     tint = MaterialTheme.colorScheme.onPrimary,
-                    modifier = Modifier.size(36.dp)
+                    modifier = Modifier.size(38.dp)
                 )
             }
         }
 
-        IconButton(onClick = onNext) {
+        Spacer(Modifier.width(28.dp))
+
+        IconButton(onClick = onNext, modifier = Modifier.size(56.dp)) {
             Icon(
                 imageVector = Icons.Rounded.SkipNext,
                 contentDescription = "Next",
                 tint = MaterialTheme.colorScheme.onBackground,
-                modifier = Modifier.size(36.dp)
+                modifier = Modifier.size(40.dp)
             )
         }
-
-        IconButton(onClick = onCycleRepeat) {
-            Icon(
-                imageVector = if (repeatMode == Player.REPEAT_MODE_ONE) {
-                    Icons.Rounded.RepeatOne
-                } else {
-                    Icons.Rounded.Repeat
-                },
-                contentDescription = "Repeat",
-                tint = if (repeatMode == Player.REPEAT_MODE_OFF) {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                } else {
-                    MaterialTheme.colorScheme.primary
-                },
-                modifier = Modifier.size(24.dp)
-            )
-        }
-    }
-}
-
-@Composable
-private fun QueueRow(
-    index: Int,
-    song: Song,
-    isCurrent: Boolean,
-    onClick: () -> Unit
-) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .background(
-                if (isCurrent) MaterialTheme.colorScheme.surfaceContainerHigh
-                else Color.Transparent
-            )
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick
-            )
-            .padding(horizontal = 8.dp, vertical = 6.dp)
-    ) {
-        Text(
-            text = "%02d".format(index + 1),
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.End,
-            modifier = Modifier.width(26.dp)
-        )
-        Spacer(Modifier.width(10.dp))
-        Column(Modifier.weight(1f)) {
-            Text(
-                text = song.title,
-                style = MaterialTheme.typography.bodyLarge,
-                color = if (isCurrent) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    MaterialTheme.colorScheme.onBackground
-                },
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = song.artist,
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-        Text(
-            text = formatDuration(song.durationMs),
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
     }
 }
